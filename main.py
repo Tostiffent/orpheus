@@ -1,4 +1,4 @@
-from typing import Optional, List
+from typing import Optional, List, Dict, Any
 import json
 import os
 import io
@@ -7,9 +7,15 @@ import time
 import wave
 import re
 import numpy as np
+import csv
+import asyncio
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime
+import pandas as pd
 
 import boto3
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, UploadFile, File, BackgroundTasks
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 from orpheus_tts import OrpheusModel
 from google.cloud import aiplatform
@@ -18,6 +24,9 @@ from google.oauth2 import service_account
 
 
 app = FastAPI()
+
+# Service account credentials for Google Cloud Vertex AI
+
 
 
 class SynthesizeRequest(BaseModel):
@@ -29,19 +38,40 @@ class SynthesizeRequest(BaseModel):
    voice: Optional[str] = "tara"
 
 
+class BatchJobStatus(BaseModel):
+   job_id: str
+   status: str  # "processing", "completed", "failed"
+   total_books: int
+   completed_books: int
+   failed_books: int
+   results: List[Dict[str, Any]]
+   started_at: str
+   completed_at: Optional[str] = None
+
+
 _model: Optional[OrpheusModel] = None
 _vertex_model: Optional[GenerativeModel] = None
+
+# Global storage for batch job statuses
+_batch_jobs: Dict[str, BatchJobStatus] = {}
 
 
 def _get_model() -> OrpheusModel:
    global _model
    if _model is None:
-      _model = OrpheusModel(
-         model_name="canopylabs/orpheus-3b-0.1-ft",
-         max_model_len=4096,  # Set to fit within KV cache limit (51040)
-         dtype="float16",
-      )
+      try:
+         _model = OrpheusModel(
+            model_name="canopylabs/orpheus-3b-0.1-ft",
+            max_model_len=4096,  # Set to fit within KV cache limit (51040)
+            dtype="float16",
+         )
+         print("✅ Orpheus TTS model initialized successfully")
+      except Exception as e:
+         print(f"❌ Failed to initialize Orpheus TTS model: {e}")
+         raise e
    return _model
+
+
 
 
 def _get_vertex_model() -> GenerativeModel:
@@ -125,14 +155,14 @@ def _generate_summary_text(title: str, author: str, prompt_override: Optional[st
          - Place these expressions naturally within the text where appropriate
       
       Respond with ONLY a valid JSON object in this exact format:
-      {
+      {{
           "story_summary": "The main story summary in 3-4 short paragraphs (200-300 words total). Include emotional expressions like <laugh>, <chuckle>, <sigh>, <cough>, <sniffle>, <groan>, <yawn>, <gasp> to make the audio more engaging. Make sure to escape all quotes with backslashes.",
           "key_characters": ["Character 1", "Character 2", "Character 3"],
           "main_themes": ["Theme 1", "Theme 2", "Theme 3"],
           "key_lessons": ["Lesson 1", "Lesson 2", "Lesson 3"],
           "fun_facts": ["Fact 1", "Fact 2", "Fact 3"],
           "author_highlights": "Special note about the author {author} and their writing style"
-      }
+      }}
       
       CRITICAL: Return ONLY the JSON object. No markdown, no explanations, no additional text.
       """
@@ -369,6 +399,151 @@ def _upload_to_s3(wav_bytes: bytes) -> dict:
    return {"bucket": bucket, "key": key, "url": url}
 
 
+def _process_single_book(title: str, author: str, voice: str, job_id: str) -> Dict[str, Any]:
+   """Process a single book and return result."""
+   try:
+      print(f"📚 Processing: {title} by {author}")
+      
+      # Generate summary
+      summary_text = _generate_summary_text(title, author, None)
+      if not summary_text:
+         return {
+            "title": title,
+            "author": author,
+            "status": "failed",
+            "error": "Failed to generate summary text"
+         }
+      
+      # Synthesize audio
+      wav_bytes, audio_seconds, generation_seconds = _synthesize_wav_bytes(summary_text, voice)
+      s3_info = _upload_to_s3(wav_bytes)
+      
+      result = {
+         "title": title,
+         "author": author,
+         "status": "completed",
+         "voice": voice,
+         "audio_seconds": round(audio_seconds, 2),
+         "generation_seconds": round(generation_seconds, 2),
+         "s3": s3_info
+      }
+      
+      print(f"✅ Completed: {title} by {author}")
+      return result
+      
+   except Exception as e:
+      print(f"❌ Failed: {title} by {author} - {e}")
+      return {
+         "title": title,
+         "author": author,
+         "status": "failed",
+         "error": str(e)
+      }
+
+
+def _process_batch_books(books: List[Dict[str, str]], voice: str, job_id: str):
+   """Process multiple books in background."""
+   global _batch_jobs
+   
+   job = _batch_jobs[job_id]
+   job.status = "processing"
+   
+   print(f"🚀 Starting batch processing for {len(books)} books")
+   
+   for i, book in enumerate(books):
+      title = book.get("title", "").strip()
+      author = book.get("author", "").strip()
+      
+      if not title or not author:
+         result = {
+            "title": title or "Unknown",
+            "author": author or "Unknown", 
+            "status": "failed",
+            "error": "Missing title or author"
+         }
+         job.failed_books += 1
+      else:
+         result = _process_single_book(title, author, voice, job_id)
+         if result["status"] == "completed":
+            job.completed_books += 1
+         else:
+            job.failed_books += 1
+      
+      job.results.append(result)
+      print(f"📊 Progress: {i+1}/{len(books)} - Completed: {job.completed_books}, Failed: {job.failed_books}")
+   
+   # Mark job as completed
+   job.status = "completed"
+   job.completed_at = datetime.now().isoformat()
+   print(f"🎉 Batch processing completed! {job.completed_books} successful, {job.failed_books} failed")
+
+
+def _parse_file_content(file_content: bytes, filename: str) -> List[Dict[str, str]]:
+   """Parse CSV or Excel file content and return list of book dictionaries."""
+   books = []
+   
+   # Check file extension
+   if filename.lower().endswith(('.xlsx', '.xls')):
+      # Handle Excel files
+      try:
+         df = pd.read_excel(io.BytesIO(file_content))
+         for _, row in df.iterrows():
+            # Handle different possible column names
+            title = row.get("title") or row.get("Title") or row.get("book") or row.get("Book") or row.get("name") or row.get("Name")
+            author = row.get("author") or row.get("Author") or row.get("writer") or row.get("Writer")
+            
+            if pd.notna(title) and pd.notna(author) and str(title).strip() and str(author).strip():
+               books.append({"title": str(title).strip(), "author": str(author).strip()})
+      except Exception as e:
+         raise HTTPException(status_code=400, detail=f"Failed to parse Excel file: {str(e)}")
+   
+   else:
+      # Handle CSV files
+      try:
+         csv_content = file_content.decode('utf-8-sig')  # Handle BOM
+         print(f"📄 CSV Content: {repr(csv_content[:200])}")  # Debug: show first 200 chars
+         
+         csv_reader = csv.DictReader(io.StringIO(csv_content))
+         
+         for i, row in enumerate(csv_reader):
+            print(f"📋 Row {i}: {row}")  # Debug: show each row
+            
+            # Handle different possible column names
+            title = row.get("title") or row.get("Title") or row.get("book") or row.get("Book") or row.get("name") or row.get("Name")
+            author = row.get("author") or row.get("Author") or row.get("writer") or row.get("Writer")
+            
+            print(f"🔍 Extracted - Title: '{title}', Author: '{author}'")  # Debug: show extracted values
+            
+            # Check if both title and author are not empty/None
+            if title and author and str(title).strip() and str(author).strip():
+               books.append({"title": str(title).strip(), "author": str(author).strip()})
+               print(f"✅ Added book: {title} by {author}")
+            else:
+               print(f"❌ Skipped row {i}: empty title or author")
+               
+      except UnicodeDecodeError:
+         # Try with different encodings
+         for encoding in ['utf-8-sig', 'latin-1', 'cp1252', 'iso-8859-1']:
+            try:
+               csv_content = file_content.decode(encoding)
+               csv_reader = csv.DictReader(io.StringIO(csv_content))
+               
+               for row in csv_reader:
+                  title = row.get("title") or row.get("Title") or row.get("book") or row.get("Book") or row.get("name") or row.get("Name")
+                  author = row.get("author") or row.get("Author") or row.get("writer") or row.get("Writer")
+                  
+                  if title and author and str(title).strip() and str(author).strip():
+                     books.append({"title": str(title).strip(), "author": str(author).strip()})
+               break
+            except UnicodeDecodeError:
+               continue
+         else:
+            raise HTTPException(status_code=400, detail="Failed to decode file. Please ensure it's a valid CSV or Excel file.")
+   
+   print(f"📚 Total books parsed: {len(books)}")
+   return books
+
+
 @app.post("/synthesize")
 def synthesize(req: SynthesizeRequest):
    voice = req.voice or "tara"
@@ -416,6 +591,77 @@ def synthesize(req: SynthesizeRequest):
       "audio_seconds": round(audio_seconds, 2),
       "generation_seconds": round(generation_seconds, 2),
       "s3": s3_info,
+   }
+
+
+@app.post("/synthesize/batch")
+async def synthesize_batch(
+   background_tasks: BackgroundTasks,
+   csv_file: UploadFile = File(...),
+   voice: str = "tara"
+):
+   """Upload CSV file and start batch processing of audiobooks."""
+   global _batch_jobs
+   
+   # Generate unique job ID
+   job_id = str(uuid.uuid4())
+   
+   try:
+      # Read and parse file (CSV or Excel)
+      file_content = await csv_file.read()
+      
+      books = _parse_file_content(file_content, csv_file.filename)
+      
+      if not books:
+         raise HTTPException(status_code=400, detail="No valid books found in file. Ensure file has 'title' and 'author' columns.")
+      
+      # Create job status
+      job_status = BatchJobStatus(
+         job_id=job_id,
+         status="pending",
+         total_books=len(books),
+         completed_books=0,
+         failed_books=0,
+         results=[],
+         started_at=datetime.now().isoformat()
+      )
+      
+      _batch_jobs[job_id] = job_status
+      
+      # Start background processing
+      background_tasks.add_task(_process_batch_books, books, voice, job_id)
+      
+      return {
+         "message": "Batch processing started",
+         "job_id": job_id,
+         "total_books": len(books),
+         "status_url": f"/batch/status/{job_id}"
+      }
+      
+   except Exception as e:
+      raise HTTPException(status_code=500, detail=f"Failed to process CSV: {str(e)}")
+
+
+@app.get("/batch/status/{job_id}")
+def get_batch_status(job_id: str):
+   """Get the status of a batch processing job."""
+   global _batch_jobs
+   
+   if job_id not in _batch_jobs:
+      raise HTTPException(status_code=404, detail="Job not found")
+   
+   job = _batch_jobs[job_id]
+   return job
+
+
+@app.get("/batch/jobs")
+def list_batch_jobs():
+   """List all batch processing jobs."""
+   global _batch_jobs
+   
+   return {
+      "jobs": list(_batch_jobs.values()),
+      "total_jobs": len(_batch_jobs)
    }
 
 
